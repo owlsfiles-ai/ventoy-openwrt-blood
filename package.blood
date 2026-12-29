@@ -1,0 +1,5 @@
+Package {
+    name: "ventoy_openwrt"
+    version: "0.1.0"
+    entry: "ventoy_openwrt.main"
+}

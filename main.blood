@@ -1,0 +1,550 @@
+namespace ventoy_openwrt
+
+// ventoy-openwrt (Blood edition): helper for the Ventoy OpenWrt
+// plugin, which lets Ventoy boot an OpenWrt .img file. Re-implements
+// the three shell scripts from ventoy/OpenWrtPlugin (GPL-3.0):
+//   pack.sh    -> pack        (tar -cJf ventoy_openwrt.xz)
+//   newver.sh  -> newver      (extract dm-mod.ko/dax.ko from
+//                              kmod-dm/kmod-dax .ipk packages of a new
+//                              OpenWrt release into the tree, then pack)
+//   ventoy_openwrt_squashfs.sh -> squashfs-fix / inspect
+//                              (pad a combined-squashfs image so
+//                              partition 2 fits inside the file)
+// Improvements over the scripts: no unquoted-variable word splitting,
+// the .ipk files are kept unless --delete-ipk is given, --dry-run for
+// squashfs-fix, and truncated images are rejected instead of being
+// read out of bounds. Requires system tar (+ xz) for pack/newver and
+// gzip for .img.gz input, like upstream.
+
+pub fn usage() -> str {
+    "ventoy-openwrt 0.1.0 (Blood edition) — Ventoy OpenWrt plugin helper\n\nUSAGE:\n  ventoy-openwrt pack [TREE_DIR] [-o ventoy_openwrt.xz] [--force]\n  ventoy-openwrt newver [--tree ventoy_openwrt] [-o ventoy_openwrt.xz]\n                        [--delete-ipk] Kmod.ipk [more.ipk ...]\n  ventoy-openwrt squashfs-fix [--dry-run] openwrt-...-combined-squashfs.img[.gz]\n  ventoy-openwrt inspect openwrt-...-combined-squashfs.img\n  ventoy-openwrt --help | --version\n\nnewver: download kmod-dax_*.ipk and kmod-dm_*.ipk for the new\nOpenWrt release (see ventoy.net/en/doc_openwrt.html), unpack the\ncurrent ventoy_openwrt.xz next to them, then run newver on the\n.ipk files. Modules land in TREE/<kernel-version>/<64|generic|legacy>/.\n"
+}
+
+pub fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+pub fn run_cmd(program: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        cmd.args.push(args[i].clone())
+        i = i + 1
+    }
+    let ok = try {
+        let output = std.sys.Process.run(cmd)?
+        std.sys.Stdio.write_out(output.stdout)?
+        if output.stderr != "" {
+            std.sys.Stdio.eprintln(output.stderr)
+        }
+        true
+    } catch {
+        std.sys.Nonzero { output } => {
+            std.sys.Stdio.write_out(output.stdout)?
+            std.sys.Stdio.eprintln(output.stderr)
+            false
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot run ${program} (is it installed?)")
+            false
+        }
+    }
+    ok
+}
+
+pub fn trim_trailing_slash(p: str) -> str {
+    let s = p.clone()
+    while s.len() > 1 && s.ends_with("/") {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+pub fn base_name(p: str) -> str {
+    let t = trim_trailing_slash(p)
+    let parts = t.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn parent_dir(p: str) -> str {
+    let t = trim_trailing_slash(p)
+    let parent = try { std.path.parent(t)? } catch { std.NotFound { .. } => "" }
+    if parent == "" {
+        "."
+    } else {
+        parent
+    }
+}
+
+pub fn pack(tree: str, out_path: str, force: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let st = try { std.sys.Fs.stat(tree)? } catch { std.sys.IoError { .. } => std.sys.Stat { kind: std.sys.FileKind.Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }
+    if st.kind != std.sys.FileKind.Dir {
+        std.sys.Stdio.eprintln("error: tree ${tree} is not a directory")
+        return 1u8
+    }
+    if std.sys.Fs.exists(out_path)? && !force {
+        std.sys.Stdio.eprintln("error: ${out_path} already exists (use --force)")
+        return 1u8
+    }
+    let out_abs = if out_path.starts_with("/") {
+        out_path.clone()
+    } else {
+        let pwd = std.sys.Env.var("PWD")
+        let base = match pwd {
+            .Some(v) => v,
+            .None => ".",
+        }
+        "${base}/${out_path}"
+    }
+    // Upstream: tar -cJf ventoy_openwrt.xz ventoy_openwrt/
+    if !run_cmd("tar", ["-cJf", out_abs, "-C", parent_dir(tree), base_name(tree)])? {
+        std.sys.Stdio.eprintln("error: tar failed")
+        return 1u8
+    }
+    let size = std.sys.Fs.stat(out_path)?.len
+    out("packed ${tree}/ into ${out_path} (${size} bytes)\n======== SUCCESS =============\n")?
+    0u8
+}
+
+pub fn machine_of(ipk_name: str) -> str {
+    if ipk_name.contains("x86_64") {
+        "64"
+    } else if ipk_name.contains("i386_pentium4") {
+        "generic"
+    } else {
+        "legacy"
+    }
+}
+
+pub fn remove_tree(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => std.sys.Stat { kind: std.sys.FileKind.Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }
+    if st.kind == std.sys.FileKind.Dir {
+        let items = std.sys.Fs.list(path)?
+        let i: u64 = 0
+        while i < items.len() {
+            remove_tree("${path}/${items[i].name}")?
+            i = i + 1
+        }
+    }
+    let _ignored = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn newver(tree: str, out_path: str, delete_ipk: bool, ipks: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if ipks.len() == 0 {
+        std.sys.Stdio.eprintln("error: newver needs at least one .ipk file")
+        return 1u8
+    }
+    std.sys.Fs.make_dir_all(tree)?
+    let idx: u64 = 0
+    while idx < ipks.len() {
+        let ipk = ipks[idx].clone()
+        let name = base_name(ipk)
+        if !name.ends_with(".ipk") {
+            std.sys.Stdio.eprintln("error: ${name} does not end with .ipk")
+            return 1u8
+        }
+        let tmp = "/tmp/ventoy-openwrt-blood-tmp"
+        if std.sys.Fs.exists(tmp)? {
+            std.sys.Stdio.eprintln("error: ${tmp} already exists; refusing to reuse or delete it (remove it yourself if it is stale)")
+            return 1u8
+        }
+        std.sys.Fs.make_dir_all(tmp)?
+        if !run_cmd("tar", ["-xzf", ipk.clone(), "-C", tmp.clone(), "--no-same-owner", "--no-same-permissions"])? {
+            std.sys.Stdio.eprintln("error: tar failed extracting ${name}")
+            remove_tree(tmp)?
+            return 1u8
+        }
+        let candidates: Vec<str> = ["data.tar.gz", "data.tar.xz", "data.tar.zst", "data.tar"]
+        let data_tar = ""
+        let c: u64 = 0
+        while c < candidates.len() {
+            if data_tar == "" && std.sys.Fs.exists("${tmp}/${candidates[c]}")? {
+                data_tar = "${tmp}/${candidates[c]}"
+            }
+            c = c + 1
+        }
+        if data_tar == "" {
+            std.sys.Stdio.eprintln("error: ${name}: no data.tar.* inside the .ipk")
+            remove_tree(tmp)?
+            return 1u8
+        }
+        if !run_cmd("tar", ["-xf", data_tar, "-C", tmp.clone(), "--no-same-owner", "--no-same-permissions"])? {
+            std.sys.Stdio.eprintln("error: tar failed extracting data archive of ${name}")
+            remove_tree(tmp)?
+            return 1u8
+        }
+        let modules = "${tmp}/lib/modules"
+        let mod_st = try { std.sys.Fs.stat(modules)? } catch { std.sys.IoError { .. } => std.sys.Stat { kind: std.sys.FileKind.Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 } }
+        if mod_st.kind != std.sys.FileKind.Dir {
+            std.sys.Stdio.eprintln("error: ${name}: no lib/modules/ inside the .ipk")
+            remove_tree(tmp)?
+            return 1u8
+        }
+        let kvers = std.sys.Fs.list(modules)?
+        let kv = ""
+        let kv_count: u64 = 0
+        let k: u64 = 0
+        while k < kvers.len() {
+            if kvers[k].kind == std.sys.FileKind.Dir {
+                kv = kvers[k].name.clone()
+                kv_count = kv_count + 1
+            }
+            k = k + 1
+        }
+        if kv_count != 1 {
+            std.sys.Stdio.eprintln("error: ${name}: expected exactly one kernel version under lib/modules, found ${kv_count}")
+            remove_tree(tmp)?
+            return 1u8
+        }
+        let machine = machine_of(name)
+        let dest = "${tree}/${kv}/${machine}"
+        std.sys.Fs.make_dir_all(dest)?
+        let kos: Vec<str> = ["dm-mod.ko", "dax.ko"]
+        let copied = ""
+        let m: u64 = 0
+        while m < kos.len() {
+            let src = "${modules}/${kv}/${kos[m]}"
+            if std.sys.Fs.exists(src)? {
+                let bytes = std.sys.Fs.read(src)?
+                std.sys.Fs.write("${dest}/${kos[m]}", bytes)?
+                if copied != "" {
+                    copied = "${copied}, "
+                }
+                copied = "${copied}${kos[m]}"
+            }
+            m = m + 1
+        }
+        remove_tree(tmp)?
+        if copied == "" {
+            std.sys.Stdio.eprintln("error: ${name}: neither dm-mod.ko nor dax.ko found for kernel ${kv}")
+            return 1u8
+        }
+        out("${name}: copied ${copied} -> ${tree}/${kv}/${machine}/\n")?
+        if delete_ipk {
+            std.sys.Fs.remove(ipk)?
+        }
+        idx = idx + 1
+    }
+    pack(tree, out_path, true)?
+}
+
+// ---------- squashfs image partition-2 padding ----------
+pub struct ImgInfo {
+    gpt: bool,
+    part2_start: u64,
+    part2_end: u64,
+    file_size: u64,
+    error: str,
+}
+
+pub fn le32(data: Vec<u8>, at: u64) -> u64 {
+    data[at].to_u64() + data[at + 1].to_u64() * 256 + data[at + 2].to_u64() * 65536 + data[at + 3].to_u64() * 16777216
+}
+
+pub fn le64(data: Vec<u8>, at: u64) -> u64 {
+    le32(data, at) + le32(data, at + 4) * 4294967296
+}
+
+pub fn analyse(head: Vec<u8>, file_size: u64) -> ImgInfo {
+    if head.len() < 512 {
+        return ImgInfo { gpt: false, part2_start: 0, part2_end: 0, file_size: file_size, error: "image is only ${file_size} bytes; too small to hold a partition table" }
+    }
+    let is_gpt = head.len() >= 520
+        && head[512] == 69u8 && head[513] == 70u8 && head[514] == 73u8 && head[515] == 32u8
+        && head[516] == 80u8 && head[517] == 65u8 && head[518] == 82u8 && head[519] == 84u8
+    if is_gpt {
+        // GPT: entries start at LBA 2 (offset 1024), 128 bytes each;
+        // partition 2's last LBA is at 1024 + 128 + 40 = 1192.
+        if head.len() < 1200 {
+            return ImgInfo { gpt: true, part2_start: 0, part2_end: 0, file_size: file_size, error: "truncated GPT image (need at least 1200 bytes)" }
+        }
+        return ImgInfo { gpt: true, part2_start: 0, part2_end: le64(head, 1192) + 1, file_size: file_size, error: "" }
+    }
+    // MBR: partition entry 2 at 446+16=462; start LBA at +8, count +12.
+    let start = le32(head, 470)
+    let count = le32(head, 474)
+    if start == 0 || count == 0 {
+        return ImgInfo { gpt: false, part2_start: 0, part2_end: 0, file_size: file_size, error: "MBR partition 2 is empty (start/count is zero)" }
+    }
+    ImgInfo { gpt: false, part2_start: start, part2_end: start + count, file_size: file_size, error: "" }
+}
+
+pub fn describe(info: ImgInfo) -> str {
+    let filesec = info.file_size / 512
+    let kind = if info.gpt { "GPT" } else { "MBR" }
+    let start_part = if info.gpt { "" } else { "startsec=${info.part2_start} " }
+    let s = "${kind} partition table\npartition 2: ${start_part}endsec=${info.part2_end}\nfilesize=${info.file_size} filesec=${filesec}"
+    if info.file_size % 512 != 0 {
+        s = "${s}\nfile size is not a multiple of 512 (mod=${info.file_size % 512})"
+    }
+    if info.part2_end > filesec {
+        s = "${s}\npartition 2 extends ${info.part2_end - filesec} sector(s) past the end of the file"
+    } else {
+        s = "${s}\npartition 2 fits inside the file"
+    }
+    s
+}
+
+pub fn read_head(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let buf = std.bytes.Bytes.new()
+    let ok = try { let _n = std.sys.Fs.read_at(fd, 0, 4096, mut buf)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close(move fd)?
+    if !ok {
+        return Vec.new()
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn inspect_img(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let info = analyse(read_head(path)?, st.len)
+    if info.error != "" {
+        std.sys.Stdio.eprintln("error: ${info.error}")
+        return 1u8
+    }
+    out("${describe(info)}\n")?
+    0u8
+}
+
+pub fn append_zeros(path: str, count: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    let chunk: Vec<u8> = Vec.filled<u8>(1048576, 0u8)
+    let left = count
+    let ok = true
+    while left > 0 && ok {
+        let n: u64 = if left < 1048576 { left } else { 1048576 }
+        let wok = try { std.sys.Fs.write_all(fd, chunk.slice(0, n))?; true } catch { std.sys.IoError { .. } => false }
+        if !wok {
+            ok = false
+        } else {
+            left = left - n
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    ok
+}
+
+pub fn squashfs_fix(path: str, dry_run: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let img = path.clone()
+    if path.ends_with(".gz") {
+        let stripped = path[0..path.len() - 3].clone()
+        out("decompressing ${path} ...\n")?
+        if dry_run {
+            out("dry-run: would decompress ${path} to ${stripped} and pad partition 2\n")?
+            return 0u8
+        }
+        // gzip -dkf writes the .img next to the .gz, like upstream zcat.
+        if !run_cmd("gzip", ["-dkf", "--", path.clone()])? {
+            std.sys.Stdio.eprintln("error: gzip failed decompressing ${path}")
+            return 1u8
+        }
+        img = stripped
+    } else if !path.ends_with(".img") {
+        std.sys.Stdio.eprintln("error: invalid file format: ${path} (expected .img or .img.gz)")
+        return 1u8
+    }
+    if img.starts_with("/dev/") {
+        std.sys.Stdio.eprintln("error: refusing to pad ${img}: expected a regular image file, not a device")
+        return 1u8
+    }
+    out("processing ${img} ...\n")?
+    let size = std.sys.Fs.stat(img)?.len
+    let info = analyse(read_head(img)?, size)
+    if info.error != "" {
+        std.sys.Stdio.eprintln("error: ${info.error}")
+        return 1u8
+    }
+    out("${describe(info)}\n")?
+    let new_size = size
+    if new_size % 512 != 0 {
+        let aligned = new_size + (512 - new_size % 512)
+        out("align file size ${size} -> ${aligned}\n")?
+        new_size = aligned
+    }
+    // Cap the extension: a crafted partition table must not make us
+    // write terabytes of zeros.
+    let need = info.part2_end * 512
+    if need > size + 4294967296 {
+        std.sys.Stdio.eprintln("error: partition 2 claims to end at ${need} bytes, more than 4 GiB past the ${size}-byte file; refusing to pad (corrupt or crafted image?)")
+        return 1u8
+    }
+    if need > new_size {
+        out("appending ${info.part2_end - new_size / 512} sector(s) at the end of the file ...\n")?
+        new_size = need
+    }
+    if new_size == size {
+        out("no need to process the file ...\n")?
+    } else if dry_run {
+        out("dry-run: would extend ${img} from ${size} to ${new_size} bytes\n")?
+    } else {
+        if !append_zeros(img, new_size - size)? {
+            std.sys.Stdio.eprintln("error: cannot extend ${img}")
+            return 1u8
+        }
+        out("extended ${img} to ${new_size} bytes\n")?
+    }
+    out("\n======== SUCCESS =========\n")?
+    0u8
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            out(usage())?
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            out(usage())?
+            0u8
+        } else if cmd == "--version" || cmd == "-V" {
+            out("ventoy-openwrt 0.1.0 (Blood edition)\n")?
+            0u8
+        } else if cmd == "pack" {
+            let tree = "ventoy_openwrt"
+            let out_path = "ventoy_openwrt.xz"
+            let force = false
+            let bad = ""
+            let i: u64 = 1
+            while i < args.len() {
+                let a = args[i]
+                if a == "-o" || a == "--output" {
+                    if i + 1 >= args.len() {
+                        bad = "missing value for -o"
+                        i = args.len()
+                    } else {
+                        out_path = args[i + 1].clone()
+                        i = i + 2
+                    }
+                } else if a == "--force" || a == "-f" {
+                    force = true
+                    i = i + 1
+                } else if !a.starts_with("-") {
+                    tree = a.clone()
+                    i = i + 1
+                } else {
+                    bad = "unexpected argument: ${a}"
+                    i = args.len()
+                }
+            }
+            if bad != "" {
+                std.sys.Stdio.eprintln("error: ${bad}")
+                1u8
+            } else {
+                pack(tree, out_path, force)?
+            }
+        } else if cmd == "newver" {
+            let tree = "ventoy_openwrt"
+            let out_path = "ventoy_openwrt.xz"
+            let delete_ipk = false
+            let ipks: Vec<str> = Vec.new()
+            let bad = ""
+            let i: u64 = 1
+            while i < args.len() {
+                let a = args[i]
+                if a == "--tree" || a == "-o" || a == "--output" {
+                    if i + 1 >= args.len() {
+                        bad = "missing value for ${a}"
+                        i = args.len()
+                    } else {
+                        if a == "--tree" {
+                            tree = args[i + 1].clone()
+                        } else {
+                            out_path = args[i + 1].clone()
+                        }
+                        i = i + 2
+                    }
+                } else if a == "--delete-ipk" {
+                    delete_ipk = true
+                    i = i + 1
+                } else if !a.starts_with("-") {
+                    ipks.push(a.clone())
+                    i = i + 1
+                } else {
+                    bad = "unexpected argument: ${a}"
+                    i = args.len()
+                }
+            }
+            if bad != "" {
+                std.sys.Stdio.eprintln("error: ${bad}")
+                1u8
+            } else {
+                newver(tree, out_path, delete_ipk, ipks)?
+            }
+        } else if cmd == "squashfs-fix" {
+            let dry = false
+            let pos = ""
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--dry-run" {
+                    dry = true
+                } else if !args[i].starts_with("--") {
+                    pos = args[i].clone()
+                }
+                i = i + 1
+            }
+            if pos == "" {
+                std.sys.Stdio.eprintln("error: usage: ventoy-openwrt squashfs-fix [--dry-run] FILE.img[.gz]")
+                1u8
+            } else {
+                squashfs_fix(pos, dry)?
+            }
+        } else if cmd == "inspect" {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("error: usage: ventoy-openwrt inspect FILE.img")
+                1u8
+            } else {
+                inspect_img(args[1])?
+            }
+        } else {
+            std.sys.Stdio.eprintln("error: unknown command: ${cmd}")
+            std.sys.Stdio.eprintln(usage())
+            1u8
+        }
+    }
+}
+
+test "mbr partition2" {
+    let h: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+    // start=2048 (0x800), count=10000 (0x2710) little-endian
+    h[471] = 8u8
+    h[474] = 16u8
+    h[475] = 39u8
+    let info = analyse(h, 1048576)
+    assert info.error == ""
+    assert !info.gpt
+    assert info.part2_start == 2048
+    assert info.part2_end == 12048
+}
+
+test "gpt partition2" {
+    let h: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+    let sig = "EFI PART"
+    let i: u64 = 0
+    while i < 8 {
+        h[512 + i] = sig.byte(i)
+        i = i + 1
+    }
+    // last LBA 50000 = 0xC350
+    h[1192] = 80u8
+    h[1193] = 195u8
+    let info = analyse(h, 4096)
+    assert info.error == ""
+    assert info.gpt
+    assert info.part2_end == 50001
+}
+
+test "rejects truncated and empty" {
+    let small: Vec<u8> = Vec.filled<u8>(100, 0u8)
+    assert analyse(small, 100).error != ""
+    let empty: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+    assert analyse(empty, 4096).error != ""
+}
+
+test "machine classification" {
+    assert machine_of("kmod-dm_5.4.111-1_x86_64.ipk") == "64"
+    assert machine_of("kmod-dax_5.4.111-1_i386_pentium4.ipk") == "generic"
+    assert machine_of("kmod-dm_5.4.111-1_i386_pentium-mmx.ipk") == "legacy"
+}
